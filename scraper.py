@@ -2,7 +2,7 @@ import os
 import requests
 import asyncio
 import time
-from google import genai # New official library
+from google import genai
 from playwright.async_api import async_playwright
 
 # --- CONFIGURATION ---
@@ -13,7 +13,6 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 # 1. Initialize Gemini with STABLE API Version
 client = None
 if GEMINI_API_KEY:
-    # We explicitly force 'v1' (Stable) to avoid the 404 v1beta error
     client = genai.Client(
         api_key=GEMINI_API_KEY,
         http_options={'api_version': 'v1'} 
@@ -41,7 +40,6 @@ def load_cv():
         return ""
 
 async def get_ai_match_score(job_description, cv_text):
-    """Uses Gemini 1.5 Flash on the STABLE v1 endpoint."""
     if not client or not cv_text or not job_description:
         return 0
 
@@ -55,15 +53,11 @@ async def get_ai_match_score(job_description, cv_text):
     """
     
     try:
-        # Use a 3-second delay to avoid "503 Unavailable" errors
         await asyncio.sleep(2) 
-        
         response = client.models.generate_content(
             model="gemini-1.5-flash",
             contents=prompt
         )
-        
-        # Clean the response to get just the number
         score_text = "".join(filter(str.isdigit, response.text))
         score = int(score_text) if score_text else 0
         return score
@@ -75,9 +69,7 @@ def send_to_discord_batched(matches):
     if not DISCORD_WEBHOOK or not matches:
         return
     
-    # Only send high matches (Score 7+)
     matches.sort(key=lambda x: x['score'], reverse=True)
-    
     message = "🔥 **AI-Verified SEO Job Matches for Mahesh**\n"
     message += "------------------------------------------\n"
     
@@ -88,4 +80,71 @@ def send_to_discord_batched(matches):
             message = "*(continued...)*\n"
         message += line
     
-    requests.post(DISCORD_WEBHOOK, json={"content": me
+    requests.post(DISCORD_WEBHOOK, json={"content": message})
+
+async def analyze_job(url, cv_text):
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        context = await browser.new_context(user_agent="Mozilla/5.0 Chrome/122.0.0.0")
+        page = await context.new_page()
+        try:
+            print(f"Checking: {url}")
+            await page.goto(url, timeout=60000, wait_until="domcontentloaded")
+            await asyncio.sleep(2)
+            page_text = await page.inner_text("body")
+            
+            if "seo" not in page_text.lower():
+                return None
+                
+            score = await get_ai_match_score(page_text, cv_text)
+            if score >= 7:
+                return {"link": url, "score": score}
+            return None
+        except Exception as e:
+            print(f"Error visiting {url}: {e}")
+            return None
+        finally:
+            await browser.close()
+
+async def main():
+    print("🔍 Starting Stable AI Scraper...")
+    cv_content = load_cv()
+    if not cv_content:
+        print("❌ ERROR: my_cv.txt is empty or missing.")
+        return
+
+    raw_links = []
+    for query in SEARCH_QUERIES:
+        print(f"Searching: {query}")
+        try:
+            res = requests.post(
+                "https://google.serper.dev/search", 
+                headers={'X-API-KEY': SERPER_API_KEY, 'Content-Type': 'application/json'}, 
+                json={"q": query}
+            )
+            for item in res.json().get('organic', []):
+                raw_links.append(item['link'])
+            time.sleep(1)
+        except:
+            continue
+
+    unique_links = list(set(raw_links))
+    print(f"Analyzing {len(unique_links)} links with AI...")
+
+    top_jobs = []
+    for link in unique_links:
+        if any(x in link for x in ["google", "linkedin", "facebook", "twitter"]): continue
+        result = await analyze_job(link, cv_content)
+        if result:
+            print(f"🔥 Found High-Match ({result['score']}/10): {link}")
+            top_jobs.append(result)
+        await asyncio.sleep(4)
+
+    if top_jobs:
+        send_to_discord_batched(top_jobs)
+        print(f"✅ Success! Sent {len(top_jobs)} matches to Discord.")
+    else:
+        print("No high-match jobs found today.")
+
+if __name__ == "__main__":
+    asyncio.run(main())
