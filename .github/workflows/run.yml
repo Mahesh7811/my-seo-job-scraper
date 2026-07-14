@@ -1,20 +1,20 @@
 name: SEO Job Scraper
 on:
   schedule:
-    - cron: '0 9 * * *' # Runs every day at 9 AM
-  workflow_dispatch: # Allows you to click a button to run it manually
+    - cron: '0 9 * * *' # Runs daily at 9 AM
+  workflow_dispatch:
 
 jobs:
   scrape:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4 # Updated to latest
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5 # Updated to latest
         with:
-          python-version: '3.10'
+          python-version: '3.11' # Upgraded from 3.10 to 3.11
 
       - name: Install dependencies
         run: |
@@ -25,5 +25,5 @@ jobs:
         env:
           SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }} # ADD THIS LINE
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python scraper.py
