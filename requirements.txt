@@ -1,4 +1,4 @@
 requests
 playwright
 asyncio
-google-genai
+google-generativeai
