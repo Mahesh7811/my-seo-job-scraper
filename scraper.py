@@ -2,22 +2,12 @@ import os
 import requests
 import asyncio
 import time
-import google.generativeai as genai
 from playwright.async_api import async_playwright
 
 # --- CONFIGURATION ---
 SERPER_API_KEY = os.getenv("SERPER_API_KEY")
 DISCORD_WEBHOOK = os.getenv("DISCORD_WEBHOOK_URL")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-
-# 1. Initialize Gemini with a "Smart" Config
-if GEMINI_API_KEY:
-    genai.configure(api_key=GEMINI_API_KEY)
-    # We use 1.5-flash as it is the most reliable for scoring
-    model = genai.GenerativeModel('gemini-1.5-flash')
-    print("✅ Gemini AI initialized.")
-else:
-    print("❌ ERROR: Missing GEMINI_API_KEY.")
 
 SEARCH_QUERIES = [
     'site:lever.co "SEO" "Remote" "India"',
@@ -33,54 +23,51 @@ def load_cv():
             with open("my_cv.txt", "r") as f:
                 return f.read()
         return ""
-    except Exception as e:
-        print(f"⚠️ Warning: Could not read my_cv.txt: {e}")
+    except:
         return ""
 
-async def get_ai_match_score(job_description, cv_text):
-    """Uses Gemini to score the job. Handles the 404 error automatically."""
-    if not job_description or not cv_text:
+def get_ai_match_score_direct(job_description, cv_text):
+    """Bypasses the broken library and talks to Gemini directly via REST API."""
+    if not GEMINI_API_KEY or not job_description or not cv_text:
         return 0
 
-    prompt = f"""
-    You are an expert SEO recruiter. Compare the following Resume and Job Description.
-    RESUME: {cv_text[:2000]}
-    JOB DESCRIPTION: {job_description[:3000]}
+    # FORCING THE STABLE V1 ENDPOINT MANUALLY
+    url = f"https://generativelanguage.googleapis.com/v1/models/gemini-1.5-flash:generateContent?key={GEMINI_API_KEY}"
     
-    Score 1 to 10 based on skills, location (India/Remote), and experience.
-    Return ONLY the number (e.g., '8'). If it's a bad fit, return '0'.
-    """
+    prompt = f"Compare this Resume and Job Description. Score 1-10 on fit for a Remote/India role. Return ONLY the number.\n\nRESUME:\n{cv_text[:1500]}\n\nJD:\n{job_description[:2000]}"
     
+    payload = {
+        "contents": [{
+            "parts": [{"text": prompt}]
+        }]
+    }
+
     try:
-        # Pacing: Free tier needs a little time between requests
-        await asyncio.sleep(2)
-        response = model.generate_content(prompt)
-        # Extract only numbers from the AI response
-        score_text = "".join(filter(str.isdigit, response.text))
+        # Pacing to avoid rate limits
+        time.sleep(2)
+        response = requests.post(url, json=payload, timeout=30)
+        data = response.json()
+        
+        # Extracting the text from the raw JSON response
+        ai_response = data['candidates'][0]['content']['parts'][0]['text']
+        score_text = "".join(filter(str.isdigit, ai_response))
         return int(score_text) if score_text else 0
     except Exception as e:
-        print(f"AI Scoring Error: {e}")
+        print(f"❌ AI Error: {e}")
         return 0
 
-def send_to_discord_batched(matches):
+def send_to_discord(matches):
     if not DISCORD_WEBHOOK or not matches:
         return
-    
     matches.sort(key=lambda x: x['score'], reverse=True)
-    message = "🔥 **AI-Verified SEO Job Matches for Mahesh**\n"
-    message += "------------------------------------------\n"
-    
+    message = "🔥 **Mahesh's AI Job Match Report**\n"
     for job in matches:
         line = f"✅ **Score: {job['score']}/10** | {job['link']}\n"
-        # Safety: Check length before adding to message
         if len(message) + len(line) > 1900:
             requests.post(DISCORD_WEBHOOK, json={"content": message})
-            message = "*(continued...)*\n"
+            message = ""
         message += line
-    
-    # Final send with a check to make sure the message isn't empty
-    if message.strip():
-        requests.post(DISCORD_WEBHOOK, json={"content": message})
+    requests.post(DISCORD_WEBHOOK, json={"content": message})
 
 async def analyze_job(url, cv_text):
     async with async_playwright() as p:
@@ -93,64 +80,52 @@ async def analyze_job(url, cv_text):
             await asyncio.sleep(2)
             page_text = await page.inner_text("body")
             
-            # Basic keyword filter to save AI processing time
             if "seo" not in page_text.lower():
                 return None
                 
-            score = await get_ai_match_score(page_text, cv_text)
+            score = get_ai_match_score_direct(page_text, cv_text)
             if score >= 7:
                 return {"link": url, "score": score}
             return None
-        except Exception as e:
-            print(f"Error visiting {url}: {e}")
+        except:
             return None
         finally:
             await browser.close()
 
 async def main():
-    print("🔍 Starting Ultimate AI Scraper...")
+    print("🔍 Starting Direct-API Scraper (No Library)...")
     cv_content = load_cv()
     if not cv_content:
-        print("❌ ERROR: my_cv.txt is missing. Please add your resume text.")
+        print("❌ ERROR: my_cv.txt is missing.")
         return
 
     raw_links = []
-    # Discovery Phase
     for query in SEARCH_QUERIES:
         print(f"Searching: {query}")
         try:
-            res = requests.post(
-                "https://google.serper.dev/search", 
-                headers={'X-API-KEY': SERPER_API_KEY, 'Content-Type': 'application/json'}, 
-                json={"q": query}
-            )
+            res = requests.post("https://google.serper.dev/search", 
+                                headers={'X-API-KEY': SERPER_API_KEY}, 
+                                json={"q": query})
             for item in res.json().get('organic', []):
                 raw_links.append(item['link'])
             time.sleep(1)
-        except:
-            continue
+        except: continue
 
     unique_links = list(set(raw_links))
-    print(f"Analyzing {len(unique_links)} unique links...")
+    print(f"Analyzing {len(unique_links)} links...")
 
     top_jobs = []
     for link in unique_links:
-        # Ignore non-job links
-        if any(x in link for x in ["google", "linkedin", "facebook", "twitter"]):
-            continue
-            
+        if any(x in link for x in ["google", "linkedin"]): continue
         result = await analyze_job(link, cv_content)
         if result:
-            print(f"🔥 Found High-Match ({result['score']}/10): {link}")
+            print(f"🔥 Match ({result['score']}/10): {link}")
             top_jobs.append(result)
-        
-        # POLITE DELAY: This prevents both the websites and AI from blocking you
-        await asyncio.sleep(5)
+        await asyncio.sleep(4)
 
-    # Final Notification
     if top_jobs:
-        send_to_discord_batched(top_jobs)
-        print(f"✅ Success! Sent {len(top_jobs)} matches to Discord.")
+        send_to_discord(top_jobs)
+        print("✅ Success!")
     else:
         print("No high-match jobs found today.")
 
