@@ -9,84 +9,65 @@ SERPER_API_KEY = os.getenv("SERPER_API_KEY")
 DISCORD_WEBHOOK = os.getenv("DISCORD_WEBHOOK_URL")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-# Expanded Queries to find USA/AU companies hiring for India/Anywhere
 SEARCH_QUERIES = [
     'site:lever.co "SEO" "Remote" "India"',
     'site:greenhouse.io "SEO" "Remote" "India"',
     'site:workable.com "SEO" "Remote" "India"',
-    'site:lever.co "SEO" "Remote" "Anywhere"',
-    'site:greenhouse.io "SEO" "Remote" "Worldwide"',
-    'site:ashbyhq.com "SEO" "Remote" "India"'
 ]
 
-def load_cv():
+def test_gemini():
+    """Tests the AI key before starting the long scrape process."""
+    url = f"https://generativelanguage.googleapis.com/v1/models/gemini-1.5-flash:generateContent?key={GEMINI_API_KEY}"
+    payload = {"contents": [{"parts": [{"text": "Say 'Key is working'"}]}]}
     try:
-        if os.path.exists("my_cv.txt"):
-            with open("my_cv.txt", "r") as f:
-                return f.read()
-        return ""
-    except:
-        return ""
+        response = requests.post(url, json=payload, timeout=10)
+        if response.status_code == 200:
+            print("✅ Gemini API Connection: SUCCESS")
+            return True
+        else:
+            print(f"❌ Gemini API Connection: FAILED (Status: {response.status_code})")
+            print(f"Details: {response.text}")
+            return False
+    except Exception as e:
+        print(f"❌ Gemini API Connection: ERROR ({e})")
+        return False
 
 def get_ai_match_score_direct(job_description, cv_text):
-    """Direct REST API call to Gemini 1.5 Flash."""
-    if not GEMINI_API_KEY or not job_description or not cv_text:
+    if not GEMINI_API_KEY or not job_description:
         return 0
 
     url = f"https://generativelanguage.googleapis.com/v1/models/gemini-1.5-flash:generateContent?key={GEMINI_API_KEY}"
     
-    prompt = f"""
-    Compare this Resume and Job Description. 
-    Conditions: 
-    1. Role must be SEO.
-    2. Company is likely USA/AU based.
-    3. They allow remote work from India or 'Anywhere'.
+    # Clean and shorten text to avoid 400 errors
+    clean_jd = job_description[:2000].replace('"', "'")
+    clean_cv = cv_text[:1500].replace('"', "'")
     
-    On a scale of 1-10, how good is this fit for the candidate?
-    Return ONLY the number.
-
-    RESUME:
-    {cv_text[:1500]}
-
-    JOB DESCRIPTION:
-    {job_description[:2500]}
-    """
+    prompt = f"CV: {clean_cv}\n\nJD: {clean_jd}\n\nDoes this person fit this SEO role in India? Return ONLY a number 1-10."
     
     payload = {"contents": [{"parts": [{"text": prompt}]}]}
 
     try:
-        time.sleep(1.5) # Prevent rate limits
+        # Pacing for Free Tier
+        time.sleep(3) 
         response = requests.post(url, json=payload, timeout=30)
         data = response.json()
-        ai_response = data['candidates'][0]['content']['parts'][0]['text']
-        score_text = "".join(filter(str.isdigit, ai_response))
-        return int(score_text) if score_text else 0
+        
+        if 'candidates' in data:
+            ai_response = data['candidates'][0]['content']['parts'][0]['text']
+            score_text = "".join(filter(str.isdigit, ai_response))
+            return int(score_text) if score_text else 0
+        else:
+            # THIS WILL PRINT THE ACTUAL ERROR FROM GOOGLE
+            print(f"⚠️ AI Skip: Google rejected request. Reason: {data.get('error', {}).get('message', 'Safety/Unknown')}")
+            return 0
     except Exception as e:
-        print(f"❌ AI Match Error: {e}")
+        print(f"❌ Script Error in AI: {e}")
         return 0
-
-def send_to_discord(matches):
-    if not DISCORD_WEBHOOK or not matches:
-        return
-    # Highest score first
-    matches.sort(key=lambda x: x['score'], reverse=True)
-    
-    message = "🚀 **Mahesh's AI Job Match Report**\n"
-    message += f"Found {len(matches)} highly relevant SEO roles.\n\n"
-    
-    for job in matches:
-        line = f"✅ **Score: {job['score']}/10** | {job['link']}\n"
-        if len(message) + len(line) > 1900:
-            requests.post(DISCORD_WEBHOOK, json={"content": message})
-            message = "*(continued...)*\n"
-        message += line
-    requests.post(DISCORD_WEBHOOK, json={"content": message})
 
 async def analyze_job(url, cv_text):
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
-        # Use real browser headers to avoid being blocked
-        context = await browser.new_context(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        context = await browser.new_context(user_agent="Mozilla/5.0 Chrome/122.0.0.0")
         page = await context.new_page()
         try:
             print(f"Checking: {url}")
@@ -94,12 +75,11 @@ async def analyze_job(url, cv_text):
             await asyncio.sleep(2)
             page_text = await page.inner_text("body")
             
-            # Fast filter
             if "seo" not in page_text.lower():
                 return None
                 
             score = get_ai_match_score_direct(page_text, cv_text)
-            if score >= 7: # High quality bar
+            if score >= 7:
                 return {"link": url, "score": score}
             return None
         except:
@@ -108,41 +88,46 @@ async def analyze_job(url, cv_text):
             await browser.close()
 
 async def main():
-    print("🔍 Starting Ultimate Scraper...")
-    cv_content = load_cv()
-    if not cv_content:
-        print("❌ ERROR: my_cv.txt is missing.")
+    print("🔍 Starting AI Scraper...")
+    
+    if not test_gemini():
+        return # Stop early if API is broken
+
+    try:
+        with open("my_cv.txt", "r") as f:
+            cv_content = f.read()
+    except:
+        print("❌ ERROR: my_cv.txt not found.")
         return
 
     raw_links = []
     for query in SEARCH_QUERIES:
-        print(f"Searching: {query}")
-        # Search 2 pages per query to get more results
-        for page in range(1, 3):
-            try:
-                res = requests.post("https://google.serper.dev/search", 
-                                    headers={'X-API-KEY': SERPER_API_KEY}, 
-                                    json={"q": query, "page": page})
-                for item in res.json().get('organic', []):
-                    raw_links.append(item['link'])
-            except: continue
-        time.sleep(1)
+        try:
+            res = requests.post("https://google.serper.dev/search", 
+                                headers={'X-API-KEY': SERPER_API_KEY}, 
+                                json={"q": query})
+            for item in res.json().get('organic', []):
+                raw_links.append(item['link'])
+        except: continue
 
     unique_links = list(set(raw_links))
-    print(f"Analyzing {len(unique_links)} unique links with AI...")
+    # LIMIT to 20 jobs per run to avoid hitting Google's rate limits
+    print(f"Analyzing TOP 20 of {len(unique_links)} unique links...")
 
     top_jobs = []
-    for link in unique_links:
-        if any(x in link for x in ["google", "linkedin", "twitter"]): continue
+    for link in unique_links[:20]:
+        if any(x in link for x in ["google", "linkedin"]): continue
         result = await analyze_job(link, cv_content)
         if result:
-            print(f"🔥 Match ({result['score']}/10): {result['link']}")
+            print(f"🔥 Match ({result['score']}/10): {link}")
             top_jobs.append(result)
-        await asyncio.sleep(4) # Polite delay
+        await asyncio.sleep(5)
 
     if top_jobs:
-        send_to_discord(top_jobs)
-        print(f"✅ Success! {len(top_jobs)} jobs sent.")
+        # Send one single batch to Discord
+        message = "🔥 **AI Job Match Report**\n" + "\n".join([f"✅ Score {j['score']}/10: {j['link']}" for j in top_jobs])
+        requests.post(DISCORD_WEBHOOK, json={"content": message})
+        print("✅ Success!")
     else:
         print("No high-match jobs found today.")
 
