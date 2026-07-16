@@ -14,26 +14,38 @@ SEARCH_QUERIES = [
     'site:greenhouse.io "SEO" "Remote" "India"',
     'site:workable.com "SEO" "Remote" "India"',
     'site:ashbyhq.com "SEO" "Remote" "India"',
-    'inurl:careers "SEO" "Remote" "India"',
+    'site:app.dover.com "SEO" "India"',
     '"SEO Agency" "careers" "remote" "India"',
     '"Digital Marketing Agency" "hiring" SEO "remote" "India"'
 ]
 
 def get_ai_score(job_text, cv_text):
-    if not GEMINI_API_KEY: return 0
+    if not GEMINI_API_KEY or len(job_text) < 200: 
+        return 0
+    
     url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={GEMINI_API_KEY}"
     
+    # We tell the AI to be very specific about WHY it's scoring
     prompt = f"""
-    Score this job fit (1-10) for Mahesh Somagoni (SEO expert in India).
-    Criteria: Role is SEO. Allows Remote from India. Company is global agency/business.
-    CV: {cv_text[:1000]}
-    JD: {job_text[:1800]}
-    Return ONLY the number.
+    You are an expert SEO Recruiter. 
+    RESUME SUMMARY: {cv_text[:1000]}
+    JOB DESCRIPTION: {job_text[:3000]}
+    
+    TASK:
+    1. Is this an SEO-related role? (SEO, Content, Link Building, Growth)
+    2. Does it allow Remote work for someone living in India?
+    
+    SCORING:
+    - If it matches both, score 4-10 based on how well the skills match.
+    - If it's a perfect Agency role, score 9-10.
+    - If it explicitly forbids India remote, score 0.
+    
+    RETURN ONLY THE NUMBER.
     """
     payload = {"contents": [{"parts": [{"text": prompt}]}]}
 
     try:
-        time.sleep(2) # Anti-throttle
+        time.sleep(2)
         res = requests.post(url, json=payload, timeout=30)
         data = res.json()
         if "candidates" in data:
@@ -46,24 +58,45 @@ def get_ai_score(job_text, cv_text):
 async def analyze_job(url, cv_text):
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
-        context = await browser.new_context(user_agent="Mozilla/5.0 Chrome/122.0.0.0")
+        context = await browser.new_context(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
         page = await context.new_page()
         try:
-            await page.goto(url, timeout=60000, wait_until="domcontentloaded")
-            await asyncio.sleep(2)
-            text = (await page.inner_text("body")).lower()
+            print(f"Opening: {url}")
+            # Wait for the page to at least load the basic structure
+            await page.goto(url, timeout=60000, wait_until="networkidle")
             
-            if any(k in text for k in ["seo", "search engine", "organic", "link build"]):
-                score = get_ai_score(text, cv_text)
-                print(f"📊 Score {score}/10 for: {url}") # THIS HELPS US DEBUG
+            # CRITICAL: Wait specifically for job-related words to appear (fixes Dover/Workable/Lever)
+            try:
+                await page.wait_for_selector("text=SEO", timeout=10000)
+            except:
+                pass # If it doesn't find the word SEO in 10s, it's probably not a match
+            
+            # Scroll down to trigger any lazy-loading content
+            await page.mouse.wheel(0, 1000)
+            await asyncio.sleep(3) 
+
+            # Grab the body text
+            page_text = await page.inner_text("body")
+            
+            # Log the text length to see if we caught anything
+            print(f"DEBUG: Scraped {len(page_text)} chars from {url[:40]}...")
+
+            if any(k in page_text.lower() for k in ["seo", "search engine", "organic", "link build"]):
+                score = get_ai_score(page_text, cv_text)
+                print(f"📊 AI SCORE: {score}/10")
                 if score >= 3:
                     return {"link": url, "score": score}
+            else:
+                print("⏭️ Skipped: No SEO keywords found in extracted text.")
             return None
-        except: return None
-        finally: await browser.close()
+        except Exception as e:
+            print(f"❌ Error on {url}: {str(e)[:50]}")
+            return None
+        finally: 
+            await browser.close()
 
 async def main():
-    print("🌍 Starting Final Power Scraper...")
+    print("🌍 Starting Final Power Scraper (JS-Support Edition)...")
     try:
         with open("my_cv.txt", "r") as f: cv_content = f.read()
     except: print("❌ CV not found"); return
@@ -80,19 +113,14 @@ async def main():
                     raw_links.append(item['link'])
             except: continue
 
-    # PRIORITY SORTING: Put direct ATS links first
     unique_links = list(set(raw_links))
-    ats_links = [l for l in unique_links if any(x in l for x in ["lever.co", "greenhouse.io", "workable.com", "ashbyhq.com"])]
-    other_links = [l for l in unique_links if l not in ats_links]
-    sorted_links = ats_links + other_links
-
-    print(f"Found {len(sorted_links)} potential links. Analyzing TOP 100...")
+    # Filter out obvious non-job links immediately
+    filtered_links = [l for l in unique_links if not any(x in l for x in ["google", "linkedin", "instagram", "facebook", "youtube"])]
+    
+    print(f"Found {len(filtered_links)} unique links. Analyzing TOP 40...")
 
     matches = []
-    # Check Top 100 (Takes ~20 mins)
-    for link in sorted_links[:100]:
-        if any(x in link for x in ["google", "linkedin", "twitter", "facebook", "youtube"]): continue
-        
+    for link in filtered_links[:40]:
         res = await analyze_job(link, cv_content)
         if res:
             print(f"🔥 MATCH: {link}")
@@ -101,16 +129,16 @@ async def main():
 
     if matches:
         matches.sort(key=lambda x: x['score'], reverse=True)
-        msg = f"🌍 **SEO Agency Matches for Mahesh**\n"
+        msg = f"🌍 **High-Match SEO Jobs for Mahesh**\n"
         for m in matches:
             line = f"✅ Score {m['score']}/10: {m['link']}\n"
             if len(msg) + len(line) > 1900:
                 requests.post(DISCORD_WEBHOOK, json={"content": msg}); msg = ""
             msg += line
         requests.post(DISCORD_WEBHOOK, json={"content": msg})
-        print("✅ Results sent to Discord!")
+        print(f"✅ Success! Sent {len(matches)} jobs to Discord.")
     else:
-        print("No high-match jobs today.")
+        print("No high-match jobs found today.")
 
 if __name__ == "__main__":
     asyncio.run(main())
